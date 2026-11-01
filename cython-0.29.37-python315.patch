@@ -1,0 +1,148 @@
+Python 3.15 stopped exposing several private C API pieces that Cython 0.29
+still calls. Use the public replacements. Cutoffs match Cython 3.3 where it
+dropped the same private calls.
+
+--- a/Cython/Utility/Exceptions.c
++++ b/Cython/Utility/Exceptions.c
+@@ -17,6 +17,23 @@
+   #define __pyx_assertions_enabled() (1)
+ #elif PY_VERSION_HEX < 0x03080000  ||  CYTHON_COMPILING_IN_PYPY  ||  defined(Py_LIMITED_API)
+   #define __pyx_assertions_enabled() (!Py_OptimizeFlag)
++#elif CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030F0000
++  // _PyInterpreterState_GetConfig is internal-only in Python 3.15.
++  // __debug__ is false exactly when optimization_level != 0.
++  static int __pyx_assertions_enabled_flag;
++  #define __pyx_assertions_enabled() (__pyx_assertions_enabled_flag)
++
++  #undef __Pyx_init_assertions_enabled
++  static void __Pyx_init_assertions_enabled(void) {
++    PyObject *builtins, *debug;
++    int flag;
++    builtins = PyEval_GetBuiltins();
++    debug = builtins ? PyDict_GetItemString(builtins, "__debug__") : NULL;
++    flag = debug ? PyObject_IsTrue(debug) : 1;
++    if (flag < 0)
++      flag = 1;
++    __pyx_assertions_enabled_flag = flag;
++  }
+ #elif CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030900A6
+   // Py3.8+ has PyConfig from PEP 587, but only Py3.9 added read access to it.
+   // Py_OptimizeFlag is deprecated in Py3.12+
+--- a/Cython/Utility/ObjectHandling.c
++++ b/Cython/Utility/ObjectHandling.c
+@@ -1151,7 +1151,8 @@
+ 
+ /////////////// SetNameInClass.proto ///////////////
+ 
+-#if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030500A1
++#if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030500A1 && PY_VERSION_HEX < 0x030d0000
++// _PyDict_SetItem_KnownHash is internal-only from Python 3.13 on.
+ // Identifier names are always interned and have a pre-calculated hash value.
+ #define __Pyx_SetNameInClass(ns, name, value) \
+     (likely(PyDict_CheckExact(ns)) ? _PyDict_SetItem_KnownHash(ns, name, value, ((PyASCIIObject *) name)->hash) : PyObject_SetItem(ns, name, value))
+--- a/Cython/Utility/Profile.c
++++ b/Cython/Utility/Profile.c
+@@ -62,10 +62,17 @@
+       if (codeobj) $frame_code_cname = (PyCodeObject*) codeobj;
+ 
+ #if PY_VERSION_HEX >= 0x030b00a2
++#if PY_VERSION_HEX >= 0x030C00B1
++  // PyThreadState.cframe was removed in Python 3.12.
++  #define __Pyx_IsTracing(tstate, check_tracing, check_funcs) \
++     ((!(check_tracing) || !(tstate)->tracing) && \
++         (!(check_funcs) || (tstate)->c_profilefunc || (CYTHON_TRACE && (tstate)->c_tracefunc)))
++#else
+   #define __Pyx_IsTracing(tstate, check_tracing, check_funcs) \
+      (unlikely((tstate)->cframe->use_tracing) && \
+          (!(check_tracing) || !(tstate)->tracing) && \
+          (!(check_funcs) || (tstate)->c_profilefunc || (CYTHON_TRACE && (tstate)->c_tracefunc)))
++#endif
+ 
+   #define __Pyx_EnterTracing(tstate) PyThreadState_EnterTracing(tstate)
+ 
+--- a/Cython/Utility/Coroutine.c
++++ b/Cython/Utility/Coroutine.c
+@@ -135,7 +135,7 @@
+ 
+ 
+ static void __Pyx_Coroutine_AwaitableIterError(PyObject *source) {
+-#if PY_VERSION_HEX >= 0x030600B3 || defined(_PyErr_FormatFromCause)
++#if (PY_VERSION_HEX >= 0x030600B3 && PY_VERSION_HEX < 0x030d0000) || defined(_PyErr_FormatFromCause)
+     _PyErr_FormatFromCause(
+         PyExc_TypeError,
+         "'async for' received an invalid object "
+@@ -822,7 +822,20 @@
+             PyErr_SetNone(PyExc_StopIteration);
+         }
+         else {
++#if PY_VERSION_HEX < 0x030d00A1
+             _PyGen_SetStopIterationValue(result);
++#else
++            // _PyGen_SetStopIterationValue is internal-only from Python 3.13 on.
++            if (!PyTuple_Check(result) && !PyExceptionInstance_Check(result)) {
++                PyErr_SetObject(PyExc_StopIteration, result);
++            } else {
++                PyObject *exc = PyObject_CallFunctionObjArgs(PyExc_StopIteration, result, NULL);
++                if (likely(exc != NULL)) {
++                    PyErr_SetObject(PyExc_StopIteration, exc);
++                    Py_DECREF(exc);
++                }
++            }
++#endif
+         }
+         Py_CLEAR(result);
+     }
+--- a/Cython/Utility/StringTools.c
++++ b/Cython/Utility/StringTools.c
+@@ -873,7 +873,9 @@
+         if (!CYTHON_PEP393_ENABLED || ukind == result_ukind) {
+             memcpy((char *)result_udata + char_pos * result_ukind, udata, (size_t) (ulength * result_ukind));
+         } else {
+-            #if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030300F0 || defined(_PyUnicode_FastCopyCharacters)
++            #if PY_VERSION_HEX >= 0x030d0000
++            if (unlikely(PyUnicode_CopyCharacters(result_uval, char_pos, uval, 0, ulength) < 0)) goto bad;
++            #elif CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030300F0 || defined(_PyUnicode_FastCopyCharacters)
+             _PyUnicode_FastCopyCharacters(result_uval, char_pos, uval, 0, ulength);
+             #else
+             Py_ssize_t j;
+--- a/Cython/Utility/Optimize.c
++++ b/Cython/Utility/Optimize.c
+@@ -65,7 +65,10 @@
+ //////////////////// ListExtend.proto ////////////////////
+ 
+ static CYTHON_INLINE int __Pyx_PyList_Extend(PyObject* L, PyObject* v) {
+-#if CYTHON_COMPILING_IN_CPYTHON
++#if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX >= 0x030d0000
++    // _PyList_Extend is internal-only from Python 3.13 on. PyList_Extend is public.
++    return PyList_Extend(L, v);
++#elif CYTHON_COMPILING_IN_CPYTHON
+     PyObject* none = _PyList_Extend((PyListObject*)L, v);
+     if (unlikely(!none))
+         return -1;
+@@ -435,7 +438,7 @@
+ 
+ static CYTHON_INLINE PyObject* __Pyx_set_iterator(PyObject* iterable, int is_set,
+                                                   Py_ssize_t* p_orig_length, int* p_source_is_set) {
+-#if CYTHON_COMPILING_IN_CPYTHON
++#if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX < 0x030d0000
+     is_set = is_set || likely(PySet_CheckExact(iterable) || PyFrozenSet_CheckExact(iterable));
+     *p_source_is_set = is_set;
+     if (likely(is_set)) {
+@@ -455,7 +458,7 @@
+         PyObject* iter_obj, Py_ssize_t orig_length,
+         Py_ssize_t* ppos, PyObject **value,
+         int source_is_set) {
+-    if (!CYTHON_COMPILING_IN_CPYTHON || unlikely(!source_is_set)) {
++    if (!CYTHON_COMPILING_IN_CPYTHON || PY_VERSION_HEX >= 0x030d0000 || unlikely(!source_is_set)) {
+         *value = PyIter_Next(iter_obj);
+         if (unlikely(!*value)) {
+             return __Pyx_IterFinish();
+@@ -464,7 +467,7 @@
+         (void)ppos;
+         return 1;
+     }
+-#if CYTHON_COMPILING_IN_CPYTHON
++#if CYTHON_COMPILING_IN_CPYTHON && PY_VERSION_HEX < 0x030d0000
+     if (unlikely(PySet_GET_SIZE(iter_obj) != orig_length)) {
+         PyErr_SetString(
+             PyExc_RuntimeError,

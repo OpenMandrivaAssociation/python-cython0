@@ -1,0 +1,15 @@
+--- a/Cython/Utility/TypeConversion.c
++++ b/Cython/Utility/TypeConversion.c
+@@ -988,7 +988,11 @@
+                 unsigned char *bytes = (unsigned char *)&val;
+                 int ret = _PyLong_AsByteArray((PyLongObject *)v,
+                                               bytes, sizeof(val),
+-                                              is_little, !is_unsigned);
++                                              is_little, !is_unsigned
++#if PY_VERSION_HEX >= 0x030d0000
++                                              , 1
++#endif
++                                              );
+                 Py_DECREF(v);
+                 if (likely(!ret))
+                     return val;

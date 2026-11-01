@@ -10,14 +10,19 @@
 
 Summary:	Language for writing C extensions to Python
 Name:		python-cython0
-Version:	0.29.36
-Release:	3
+Version:	0.29.37
+Release:	1
 License:	Python
 Group:		Development/Python
 Url:		https://www.cython.org
 Source0:	https://github.com/cython/cython/archive/%{version}/cython-%{version}.tar.gz
 Source1:	%{name}.rpmlintrc
 Patch0:		cython-0.29.28-missing-header.patch
+# Python 3.13 added a with_exceptions argument to _PyLong_AsByteArray.
+Patch1:		cython-0.29.37-pylong-asbytearray.patch
+# Python 3.12 removed PyThreadState.cframe. Python 3.13+ hid several
+# private C APIs this branch still called.
+Patch2:		cython-0.29.37-python315.patch
 BuildRequires:	dos2unix
 BuildRequires:	pkgconfig(python)
 BuildRequires:	python-setuptools
